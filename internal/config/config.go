@@ -28,6 +28,13 @@ type Config struct {
 	WarmPoolRepo           string
 	WarmPoolInstallationID int64
 	WarmPoolSizes          map[string]int // label -> target count
+
+	// Snapshot resume (Phase 1 Track B). Classes listed here use
+	// ResumePoolMember (pre-captured Firecracker snapshot) instead of
+	// LaunchPoolMember (cold boot) for pool backfill. Operator is responsible
+	// for having run create-snapshot.sh on the host for each class first;
+	// controlplane does not verify snapshot presence.
+	SnapshotClasses map[string]bool
 }
 
 func Load() (*Config, error) {
@@ -45,6 +52,7 @@ func Load() (*Config, error) {
 		HostID:               os.Getenv("BLAZE_HOST_ID"),
 		WarmPoolRepo:         os.Getenv("BLAZE_WARM_POOL_REPO"),
 		WarmPoolSizes:        parsePoolSizes(os.Getenv("BLAZE_WARM_POOL_SIZES")),
+		SnapshotClasses:      parseSnapshotClasses(os.Getenv("BLAZE_SNAPSHOT_CLASSES")),
 	}
 	if cfg.HostID == "" {
 		cfg.HostID = cfg.HostAddr
@@ -118,6 +126,30 @@ func parsePoolSizes(s string) map[string]int {
 			continue
 		}
 		out[label] = n
+	}
+	return out
+}
+
+// IsSnapshotEnabled returns true when the pool manager should prefer
+// ResumePoolMember for the given class label.
+func (c *Config) IsSnapshotEnabled(class string) bool {
+	return c.SnapshotClasses[class]
+}
+
+// parseSnapshotClasses parses "label,label2" into a set. Follows the same
+// leniency posture as parsePoolSizes — blank / empty-label entries are
+// silently dropped; a typo shouldn't block the controlplane from booting.
+func parseSnapshotClasses(s string) map[string]bool {
+	out := map[string]bool{}
+	if s == "" {
+		return out
+	}
+	for _, part := range strings.Split(s, ",") {
+		label := strings.TrimSpace(part)
+		if label == "" {
+			continue
+		}
+		out[label] = true
 	}
 	return out
 }

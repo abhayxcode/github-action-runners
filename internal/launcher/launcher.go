@@ -35,5 +35,10 @@ type Result struct {
 type Launcher interface {
 	Launch(ctx context.Context, spec Spec) (*Result, error)
 	LaunchPoolMember(ctx context.Context, spec PoolSpec) (*Result, error)
+	// ResumePoolMember resumes a pre-captured Firecracker snapshot for the
+	// class in spec.Class. Pool manager picks this over LaunchPoolMember when
+	// the class is in BLAZE_SNAPSHOT_CLASSES. Takes the same PoolSpec shape;
+	// no separate ResumeSpec type.
+	ResumePoolMember(ctx context.Context, spec PoolSpec) (*Result, error)
 	Terminate(ctx context.Context, runnerID int64) error
 }

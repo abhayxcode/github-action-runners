@@ -40,6 +40,33 @@ type VMState struct {
 	StartedAt time.Time `json:"started_at"`
 }
 
+// ResumePoolRequest asks the hostagent to resume a pre-captured Firecracker
+// snapshot for the given pool class. RegTokenPayload is the same base64
+// KEY=VALUE bundle format used by LaunchPoolRequest (produced by
+// launcher.buildRegTokenPayload). The hostagent decodes it and pushes the
+// fields into MMDS so the guest can complete registration post-resume.
+type ResumePoolRequest struct {
+	RunnerID        int64  `json:"runner_id"`
+	Class           string `json:"class"`
+	RegTokenPayload string `json:"regtoken_payload"`
+}
+
+// CreateSnapshotRequest asks the hostagent to bake a new snapshot for a class.
+// Operator-triggered; expected to run once per class per host install and
+// again after rootfs rebakes.
+type CreateSnapshotRequest struct {
+	Class  string `json:"class"`
+	VCPU   int    `json:"vcpu"`
+	MemMiB int    `json:"mem_mib"`
+}
+
+// SnapshotInfo is returned by GET /snapshots and POST /snapshot/create.
+// ReadyAt is the mtime of the `ready` marker file under the snapshot dir.
+type SnapshotInfo struct {
+	Class   string    `json:"class"`
+	ReadyAt time.Time `json:"ready_at"`
+}
+
 type ErrorResponse struct {
 	Error string `json:"error"`
 }

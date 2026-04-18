@@ -68,6 +68,37 @@ func TestMockLauncherLaunchPoolMember(t *testing.T) {
 	}
 }
 
+func TestMockLauncherResumePoolMember(t *testing.T) {
+	store := newInMemStore()
+	l := NewMock(store)
+	l.sleep = 0 // skip the simulated resume delay
+
+	res, err := l.ResumePoolMember(context.Background(), PoolSpec{
+		RunnerID: 99,
+		Name:     "blaze-pool-resume",
+		Class:    "blaze-ubuntu-x64-2x",
+		VCPU:     2,
+		RAMMiB:   8192,
+		Repo:     "owner/repo",
+		Labels:   []string{"self-hosted", "blaze-ubuntu-x64-2x"},
+	})
+	if err != nil {
+		t.Fatalf("ResumePoolMember: %v", err)
+	}
+	if res == nil || res.VMID == "" {
+		t.Fatalf("result missing vm id: %+v", res)
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if got := store.statuses[99]; got != "registered" {
+		t.Errorf("runner status=%q want registered", got)
+	}
+	if _, ok := store.registered[99]; !ok {
+		t.Errorf("runner 99 was never marked registered")
+	}
+}
+
 func TestMockLauncherLaunchPoolMemberContextCancel(t *testing.T) {
 	store := newInMemStore()
 	l := NewMock(store)

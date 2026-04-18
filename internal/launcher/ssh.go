@@ -141,6 +141,55 @@ func (s *SSHLauncher) LaunchPoolMember(ctx context.Context, spec PoolSpec) (*Res
 	return &Result{VMID: "vm-" + vmID, HostID: s.cfg.Host}, nil
 }
 
+// ResumePoolMember runs resume-snapshot.sh on the host. Same token lifecycle
+// as LaunchPoolMember; the payload is pushed to the guest via MMDS inside
+// resume-snapshot.sh rather than loop-mounted into the rootfs.
+func (s *SSHLauncher) ResumePoolMember(ctx context.Context, spec PoolSpec) (*Result, error) {
+	if spec.Repo == "" {
+		return nil, fmt.Errorf("ssh-launcher: spec.Repo required for registration-token minting")
+	}
+	if spec.Class == "" {
+		return nil, fmt.Errorf("ssh-launcher: spec.Class required for snapshot resume")
+	}
+
+	slog.Info("minting registration token (resume)", "runner_id", spec.RunnerID, "class", spec.Class, "repo", spec.Repo)
+	tok, err := s.cfg.GH.RepoRegistrationToken(ctx, spec.InstallationID, spec.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("mint regtoken: %w", err)
+	}
+
+	if err := s.cfg.Store.UpdateRunnerStatus(ctx, spec.RunnerID, "launching"); err != nil {
+		return nil, fmt.Errorf("update status launching: %w", err)
+	}
+
+	payload := buildRegTokenPayload(tok.Token, spec.Name, spec.Repo, spec.Labels)
+	out, err := s.exec(ctx, fmt.Sprintf(
+		"/opt/blaze/bin/resume-snapshot.sh %d %s %s",
+		spec.RunnerID, shellEscape(spec.Class), shellEscape(payload),
+	))
+	if err != nil {
+		s.markFailed(spec.RunnerID)
+		return nil, fmt.Errorf("resume-snapshot.sh: %w\n%s", err, out)
+	}
+
+	vmID := extractKV(out, "VM_ID")
+	guestIP := extractKV(out, "GUEST_IP")
+
+	if vmID == "" || guestIP == "" || guestIP == "unknown" {
+		s.markFailed(spec.RunnerID)
+		return nil, fmt.Errorf("resume-snapshot.sh returned bad output (vm_id=%q guest_ip=%q)\n%s",
+			vmID, guestIP, out)
+	}
+
+	slog.Info("pool vm resumed from snapshot", "runner_id", spec.RunnerID, "class", spec.Class, "vm_id", vmID, "guest_ip", guestIP)
+
+	if err := s.cfg.Store.MarkRunnerRegistered(ctx, spec.RunnerID, "vm-"+vmID, s.cfg.Host); err != nil {
+		return nil, fmt.Errorf("mark registered: %w", err)
+	}
+
+	return &Result{VMID: "vm-" + vmID, HostID: s.cfg.Host}, nil
+}
+
 func (s *SSHLauncher) Terminate(ctx context.Context, runnerID int64) error {
 	out, err := s.exec(ctx, fmt.Sprintf("/opt/blaze/bin/stop-vm.sh %d", runnerID))
 	if err != nil {

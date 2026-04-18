@@ -5,12 +5,17 @@
 #   /etc/blaze-regtoken     -> warm pool: base64 KEY=VALUE bundle
 #                              (REGTOKEN, NAME, LABELS, REPO, URL)
 #                              -> ./config.sh --ephemeral + ./run.sh
+#   /etc/blaze-mmds         -> snapshot-resumed pool member: block on MMDS v1
+#                              at http://169.254.169.254/blaze until a JSON
+#                              payload with {regtoken,name,labels,url} arrives
+#                              -> ./config.sh --ephemeral + ./run.sh
 #   neither                 -> idle (sleep infinity)
 
 set -eo pipefail
 
 JIT_FILE=/etc/blaze-jitconfig
 REGTOKEN_FILE=/etc/blaze-regtoken
+MMDS_MARKER=/etc/blaze-mmds
 
 cd /home/runner/actions-runner
 
@@ -41,6 +46,27 @@ if [ -s "$REGTOKEN_FILE" ]; then
         --ephemeral \
         --unattended \
         --disableupdate
+    exec ./run.sh
+fi
+
+if [ -f "$MMDS_MARKER" ]; then
+    echo "[blaze-entrypoint] MMDS mode — polling 169.254.169.254 for config"
+    PAYLOAD=""
+    for i in $(seq 1 60); do
+        RAW=$(curl -sS --max-time 2 http://169.254.169.254/blaze 2>/dev/null || true)
+        if [ -n "$RAW" ] && echo "$RAW" | jq -e '.regtoken | length > 0' >/dev/null 2>&1; then
+            PAYLOAD="$RAW"; break
+        fi
+        sleep 1
+    done
+    if [ -z "$PAYLOAD" ]; then
+        echo "[blaze-entrypoint] MMDS poll timed out after 60s" >&2; exit 1
+    fi
+    REGTOKEN=$(echo "$PAYLOAD" | jq -r .regtoken)
+    NAME=$(echo "$PAYLOAD" | jq -r .name)
+    LABELS=$(echo "$PAYLOAD" | jq -r .labels)
+    URL=$(echo "$PAYLOAD" | jq -r .url)
+    ./config.sh --url "$URL" --token "$REGTOKEN" --name "$NAME" --labels "$LABELS" --ephemeral --unattended --disableupdate
     exec ./run.sh
 fi
 

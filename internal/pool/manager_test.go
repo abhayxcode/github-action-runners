@@ -41,10 +41,12 @@ func (f *fakeStore) ListIdleRunnersByClass(_ context.Context, _ string) ([]stora
 }
 
 type fakeLauncher struct {
-	mu        sync.Mutex
-	launched  int
-	err       error
-	seenSpecs []launcher.PoolSpec
+	mu          sync.Mutex
+	launched    int
+	resumed     int
+	err         error
+	seenSpecs   []launcher.PoolSpec
+	resumeSpecs []launcher.PoolSpec
 }
 
 func (f *fakeLauncher) LaunchPoolMember(_ context.Context, spec launcher.PoolSpec) (*launcher.Result, error) {
@@ -56,6 +58,17 @@ func (f *fakeLauncher) LaunchPoolMember(_ context.Context, spec launcher.PoolSpe
 	}
 	f.launched++
 	return &launcher.Result{VMID: "vm-fake", HostID: "host-fake"}, nil
+}
+
+func (f *fakeLauncher) ResumePoolMember(_ context.Context, spec launcher.PoolSpec) (*launcher.Result, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumeSpecs = append(f.resumeSpecs, spec)
+	if f.err != nil {
+		return nil, f.err
+	}
+	f.resumed++
+	return &launcher.Result{VMID: "vm-resumed", HostID: "host-fake"}, nil
 }
 
 func TestReconcileClass(t *testing.T) {
@@ -116,6 +129,61 @@ func TestReconcileClassLabelsInclude(t *testing.T) {
 	got := ln.seenSpecs[0].Labels
 	if len(got) != 2 || got[0] != "self-hosted" || got[1] != "blaze-ubuntu-x64-4x" {
 		t.Errorf("labels=%v want [self-hosted blaze-ubuntu-x64-4x]", got)
+	}
+}
+
+func TestReconcileClassResumesWhenSnapshotEnabled(t *testing.T) {
+	store := &fakeStore{idle: map[string]int{
+		"blaze-ubuntu-x64-2x": 0,
+		"blaze-ubuntu-x64-4x": 0,
+	}}
+	ln := &fakeLauncher{}
+	m := New(store, ln, "owner/repo", 42, map[string]ClassConfig{
+		"blaze-ubuntu-x64-2x": {Label: "blaze-ubuntu-x64-2x", VCPU: 2, RAMMiB: 8192, Target: 2},
+		"blaze-ubuntu-x64-4x": {Label: "blaze-ubuntu-x64-4x", VCPU: 4, RAMMiB: 16384, Target: 1},
+	})
+	// Only blaze-ubuntu-x64-2x is snapshot-enabled.
+	m.SetSnapshotClasses(map[string]bool{"blaze-ubuntu-x64-2x": true})
+
+	// Reconcile both classes.
+	m.reconcileAll(context.Background())
+
+	ln.mu.Lock()
+	defer ln.mu.Unlock()
+	if ln.resumed != 2 {
+		t.Errorf("resumed=%d want 2", ln.resumed)
+	}
+	if ln.launched != 1 {
+		t.Errorf("launched=%d want 1", ln.launched)
+	}
+	for _, s := range ln.resumeSpecs {
+		if s.Class != "blaze-ubuntu-x64-2x" {
+			t.Errorf("resume spec class=%q, want blaze-ubuntu-x64-2x", s.Class)
+		}
+	}
+	for _, s := range ln.seenSpecs {
+		if s.Class != "blaze-ubuntu-x64-4x" {
+			t.Errorf("cold-boot spec class=%q, want blaze-ubuntu-x64-4x", s.Class)
+		}
+	}
+}
+
+func TestReconcileClassColdBootByDefault(t *testing.T) {
+	// With no snapshot classes set, every backfill should go through
+	// LaunchPoolMember (pre-existing behaviour).
+	store := &fakeStore{idle: map[string]int{"blaze-ubuntu-x64-2x": 0}}
+	ln := &fakeLauncher{}
+	m := New(store, ln, "owner/repo", 1, map[string]ClassConfig{
+		"blaze-ubuntu-x64-2x": {Label: "blaze-ubuntu-x64-2x", VCPU: 2, RAMMiB: 8192, Target: 3},
+	})
+	if err := m.reconcileClass(context.Background(), m.classes["blaze-ubuntu-x64-2x"]); err != nil {
+		t.Fatalf("reconcileClass: %v", err)
+	}
+	if ln.resumed != 0 {
+		t.Errorf("resumed=%d want 0 when snapshot classes unset", ln.resumed)
+	}
+	if ln.launched != 3 {
+		t.Errorf("launched=%d want 3", ln.launched)
 	}
 }
 

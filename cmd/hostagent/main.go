@@ -30,9 +30,10 @@ import (
 
 func main() {
 	var (
-		addr      = flag.String("addr", "0.0.0.0:9000", "listen address")
-		statePath = flag.String("state", "/var/lib/blaze/hostagent-state.json", "VM registry persistence path")
-		scriptDir = flag.String("scripts", "/opt/blaze/bin", "directory with launch-vm.sh / stop-vm.sh")
+		addr        = flag.String("addr", "0.0.0.0:9000", "listen address")
+		statePath   = flag.String("state", "/var/lib/blaze/hostagent-state.json", "VM registry persistence path")
+		scriptDir   = flag.String("scripts", "/opt/blaze/bin", "directory with launch-vm.sh / stop-vm.sh / resume-snapshot.sh")
+		snapshotDir = flag.String("snapshots", "/opt/blaze/snapshots", "directory where per-class snapshot subdirs live")
 	)
 	flag.Parse()
 
@@ -56,7 +57,7 @@ func main() {
 		}
 	}
 
-	srv := &server{reg: reg, scripts: *scriptDir, token: token}
+	srv := &server{reg: reg, scripts: *scriptDir, snapshots: *snapshotDir, token: token}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -84,9 +85,10 @@ func main() {
 }
 
 type server struct {
-	reg     *registry
-	scripts string
-	token   string
+	reg       *registry
+	scripts   string
+	snapshots string
+	token     string
 }
 
 func (s *server) routes() http.Handler {
@@ -101,8 +103,11 @@ func (s *server) routes() http.Handler {
 		r.Use(s.authMiddleware)
 		r.Post("/vm/launch", s.launchVM)
 		r.Post("/vm/launch-pool", s.launchPoolVM)
+		r.Post("/vm/resume-pool", s.resumePoolVM)
 		r.Post("/vm/{id}/terminate", s.terminateVM)
 		r.Get("/vm/{id}", s.getVM)
+		r.Post("/snapshot/create", s.createSnapshot)
+		r.Get("/snapshots", s.listSnapshots)
 	})
 	return r
 }
@@ -259,6 +264,136 @@ func (s *server) launchPoolVM(w http.ResponseWriter, r *http.Request) {
 		Tap:      tap,
 		PID:      pid,
 	})
+}
+
+func (s *server) resumePoolVM(w http.ResponseWriter, r *http.Request) {
+	var req hostagent.ResumePoolRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json: %v", err)
+		return
+	}
+	if req.RunnerID == 0 || req.Class == "" || req.RegTokenPayload == "" {
+		writeErr(w, http.StatusBadRequest, "runner_id, class, regtoken_payload all required")
+		return
+	}
+	if _, ok := s.reg.get(req.RunnerID); ok {
+		writeErr(w, http.StatusConflict, "runner %d already running", req.RunnerID)
+		return
+	}
+
+	script := filepath.Join(s.scripts, "resume-snapshot.sh")
+	cmd := exec.CommandContext(r.Context(), "bash", script,
+		strconv.FormatInt(req.RunnerID, 10),
+		req.Class,
+		req.RegTokenPayload,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		slog.Error("resume-snapshot.sh failed", "runner_id", req.RunnerID, "class", req.Class, "err", err, "out", string(out))
+		writeErr(w, http.StatusInternalServerError, "resume failed: %v\n%s", err, string(out))
+		return
+	}
+
+	outStr := string(out)
+	vmID := extractKV(outStr, "VM_ID")
+	guestIP := extractKV(outStr, "GUEST_IP")
+	mac := extractKV(outStr, "MAC")
+	tap := extractKV(outStr, "TAP")
+	pid, _ := strconv.Atoi(extractKV(outStr, "PID"))
+
+	if vmID == "" || guestIP == "" || guestIP == "unknown" {
+		writeErr(w, http.StatusInternalServerError, "bad script output: vm_id=%q guest_ip=%q\n%s", vmID, guestIP, outStr)
+		return
+	}
+
+	st := hostagent.VMState{
+		RunnerID:  req.RunnerID,
+		VMID:      "vm-" + vmID,
+		GuestIP:   guestIP,
+		MAC:       mac,
+		Tap:       tap,
+		PID:       pid,
+		StartedAt: time.Now().UTC(),
+	}
+	if err := s.reg.set(st); err != nil {
+		slog.Error("persist registry", "err", err)
+	}
+	slog.Info("pool vm resumed from snapshot", "runner_id", req.RunnerID, "class", req.Class, "vm_id", st.VMID, "guest_ip", guestIP, "pid", pid)
+
+	writeJSON(w, http.StatusOK, hostagent.LaunchResponse{
+		RunnerID: req.RunnerID,
+		VMID:     st.VMID,
+		GuestIP:  guestIP,
+		MAC:      mac,
+		Tap:      tap,
+		PID:      pid,
+	})
+}
+
+func (s *server) createSnapshot(w http.ResponseWriter, r *http.Request) {
+	var req hostagent.CreateSnapshotRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "bad json: %v", err)
+		return
+	}
+	if req.Class == "" || req.VCPU == 0 || req.MemMiB == 0 {
+		writeErr(w, http.StatusBadRequest, "class, vcpu, mem_mib all required")
+		return
+	}
+
+	script := filepath.Join(s.scripts, "create-snapshot.sh")
+	cmd := exec.CommandContext(r.Context(), "bash", script,
+		req.Class,
+		strconv.Itoa(req.VCPU),
+		strconv.Itoa(req.MemMiB),
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		slog.Error("create-snapshot.sh failed", "class", req.Class, "err", err, "out", string(out))
+		writeErr(w, http.StatusInternalServerError, "create snapshot failed: %v\n%s", err, string(out))
+		return
+	}
+
+	info, err := s.snapshotInfo(req.Class)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "snapshot marker missing post-create: %v\n%s", err, string(out))
+		return
+	}
+
+	slog.Info("snapshot created", "class", req.Class, "ready_at", info.ReadyAt)
+	writeJSON(w, http.StatusOK, info)
+}
+
+func (s *server) listSnapshots(w http.ResponseWriter, _ *http.Request) {
+	out := []hostagent.SnapshotInfo{}
+	entries, err := os.ReadDir(s.snapshots)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		writeErr(w, http.StatusInternalServerError, "read snapshots dir: %v", err)
+		return
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		info, err := s.snapshotInfo(e.Name())
+		if err != nil {
+			// Not ready or marker missing — skip silently.
+			continue
+		}
+		out = append(out, info)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// snapshotInfo returns the SnapshotInfo for a class iff the `ready` marker
+// file exists. Returns an error otherwise.
+func (s *server) snapshotInfo(class string) (hostagent.SnapshotInfo, error) {
+	marker := filepath.Join(s.snapshots, class, "ready")
+	st, err := os.Stat(marker)
+	if err != nil {
+		return hostagent.SnapshotInfo{}, err
+	}
+	return hostagent.SnapshotInfo{Class: class, ReadyAt: st.ModTime().UTC()}, nil
 }
 
 func (s *server) terminateVM(w http.ResponseWriter, r *http.Request) {

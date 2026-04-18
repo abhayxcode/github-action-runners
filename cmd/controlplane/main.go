@@ -110,6 +110,12 @@ func main() {
 		}
 		if len(classes) > 0 {
 			mgr := pool.New(store, runnerLauncher, cfg.WarmPoolRepo, cfg.WarmPoolInstallationID, classes)
+			if len(cfg.SnapshotClasses) > 0 {
+				mgr.SetSnapshotClasses(cfg.SnapshotClasses)
+				slog.Info("snapshot resume enabled for pool classes",
+					"snapshot_classes", keys(cfg.SnapshotClasses),
+				)
+			}
 			go mgr.Run(ctx)
 			slog.Info("warm pool enabled",
 				"repo", cfg.WarmPoolRepo,
@@ -161,4 +167,12 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	_ = srv.Shutdown(shutdownCtx)
+}
+
+func keys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }

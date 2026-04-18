@@ -156,6 +156,60 @@ func (h *HTTPLauncher) LaunchPoolMember(ctx context.Context, spec PoolSpec) (*Re
 	return &Result{VMID: out.VMID, HostID: h.cfg.HostID}, nil
 }
 
+// ResumePoolMember mints a fresh regtoken and POSTs to /vm/resume-pool on the
+// host agent, which resumes a pre-captured Firecracker snapshot for the
+// class. Identical lifecycle to LaunchPoolMember otherwise.
+func (h *HTTPLauncher) ResumePoolMember(ctx context.Context, spec PoolSpec) (*Result, error) {
+	if spec.Repo == "" {
+		return nil, fmt.Errorf("http-launcher: spec.Repo required for registration-token minting")
+	}
+	if spec.Class == "" {
+		return nil, fmt.Errorf("http-launcher: spec.Class required for snapshot resume")
+	}
+
+	slog.Info("minting registration token (resume)", "runner_id", spec.RunnerID, "class", spec.Class, "repo", spec.Repo)
+	tok, err := h.cfg.GH.RepoRegistrationToken(ctx, spec.InstallationID, spec.Repo)
+	if err != nil {
+		return nil, fmt.Errorf("mint regtoken: %w", err)
+	}
+
+	if err := h.cfg.Store.UpdateRunnerStatus(ctx, spec.RunnerID, "launching"); err != nil {
+		return nil, fmt.Errorf("update status launching: %w", err)
+	}
+
+	payload := buildRegTokenPayload(tok.Token, spec.Name, spec.Repo, spec.Labels)
+	body := hostagent.ResumePoolRequest{
+		RunnerID:        spec.RunnerID,
+		Class:           spec.Class,
+		RegTokenPayload: payload,
+	}
+	resp, err := h.post(ctx, "/vm/resume-pool", body)
+	if err != nil {
+		h.markFailed(spec.RunnerID)
+		return nil, fmt.Errorf("post resume-pool: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		h.markFailed(spec.RunnerID)
+		return nil, fmt.Errorf("hostagent resume-pool status %d: %s", resp.StatusCode, string(b))
+	}
+
+	var out hostagent.LaunchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		h.markFailed(spec.RunnerID)
+		return nil, fmt.Errorf("decode resume-pool resp: %w", err)
+	}
+
+	slog.Info("pool vm resumed from snapshot", "runner_id", spec.RunnerID, "class", spec.Class, "vm_id", out.VMID, "guest_ip", out.GuestIP)
+
+	if err := h.cfg.Store.MarkRunnerRegistered(ctx, spec.RunnerID, out.VMID, h.cfg.HostID); err != nil {
+		return nil, fmt.Errorf("mark registered: %w", err)
+	}
+	return &Result{VMID: out.VMID, HostID: h.cfg.HostID}, nil
+}
+
 func (h *HTTPLauncher) Terminate(ctx context.Context, runnerID int64) error {
 	resp, err := h.post(ctx, fmt.Sprintf("/vm/%d/terminate", runnerID), nil)
 	if err != nil {

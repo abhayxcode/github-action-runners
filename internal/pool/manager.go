@@ -29,6 +29,7 @@ type Store interface {
 // Launcher is the narrow slice of launcher.Launcher needed for pool backfill.
 type Launcher interface {
 	LaunchPoolMember(ctx context.Context, spec launcher.PoolSpec) (*launcher.Result, error)
+	ResumePoolMember(ctx context.Context, spec launcher.PoolSpec) (*launcher.Result, error)
 }
 
 // ClassConfig captures per-class sizing. Target=0 disables the class.
@@ -41,12 +42,13 @@ type ClassConfig struct {
 
 // Manager reconciles per-class idle counts to target on every tick.
 type Manager struct {
-	store          Store
-	launcher       Launcher
-	classes        map[string]ClassConfig
-	repo           string
-	installationID int64
-	tick           time.Duration
+	store           Store
+	launcher        Launcher
+	classes         map[string]ClassConfig
+	repo            string
+	installationID  int64
+	tick            time.Duration
+	snapshotClasses map[string]bool
 }
 
 // New constructs a Manager. tick defaults to 15s when zero.
@@ -63,6 +65,11 @@ func New(store Store, l Launcher, repo string, installationID int64, classes map
 
 // SetTick overrides the reconcile interval (used by tests).
 func (m *Manager) SetTick(d time.Duration) { m.tick = d }
+
+// SetSnapshotClasses tells the manager which classes should be backfilled via
+// ResumePoolMember (Firecracker snapshot resume) instead of the default cold-
+// boot LaunchPoolMember. Safe to call with nil / empty map (disables).
+func (m *Manager) SetSnapshotClasses(s map[string]bool) { m.snapshotClasses = s }
 
 // Run blocks until ctx is cancelled. Reconcile errors are logged and the loop
 // continues — we never want a bad class config to kill the whole manager.
@@ -125,9 +132,11 @@ func (m *Manager) reconcileClass(ctx context.Context, cfg ClassConfig) error {
 	return nil
 }
 
-// launchOne inserts the runner row, then (synchronously) calls LaunchPoolMember.
-// Callers invoke this serially; it's cheap to run N times per class per tick
-// because the gating factor is GH API + VM boot, not CPU.
+// launchOne inserts the runner row, then (synchronously) calls either
+// ResumePoolMember (if the class is configured for snapshot resume) or
+// LaunchPoolMember (cold boot). Callers invoke this serially; it's cheap
+// to run N times per class per tick because the gating factor is GH API +
+// VM boot, not CPU.
 func (m *Manager) launchOne(ctx context.Context, cfg ClassConfig) error {
 	name := "blaze-pool-" + cfg.Label + "-" + randHex(4)
 	labels := []string{"self-hosted", cfg.Label}
@@ -140,7 +149,7 @@ func (m *Manager) launchOne(ctx context.Context, cfg ClassConfig) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.launcher.LaunchPoolMember(ctx, launcher.PoolSpec{
+	spec := launcher.PoolSpec{
 		RunnerID:       r.ID,
 		Name:           name,
 		Class:          cfg.Label,
@@ -149,7 +158,14 @@ func (m *Manager) launchOne(ctx context.Context, cfg ClassConfig) error {
 		InstallationID: m.installationID,
 		Repo:           m.repo,
 		Labels:         labels,
-	})
+	}
+	if m.snapshotClasses[cfg.Label] {
+		slog.Info("pool resume", "class", cfg.Label, "runner_id", r.ID, "name", name)
+		_, err = m.launcher.ResumePoolMember(ctx, spec)
+		return err
+	}
+	slog.Info("pool cold-boot", "class", cfg.Label, "runner_id", r.ID, "name", name)
+	_, err = m.launcher.LaunchPoolMember(ctx, spec)
 	return err
 }
 

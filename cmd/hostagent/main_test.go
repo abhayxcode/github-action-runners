@@ -19,7 +19,11 @@ func newTestServer(t *testing.T) (*server, string) {
 	if err != nil {
 		t.Fatalf("loadRegistry: %v", err)
 	}
-	return &server{reg: reg, scripts: dir, token: "secret"}, dir
+	snapshots := filepath.Join(dir, "snapshots")
+	if err := os.MkdirAll(snapshots, 0o755); err != nil {
+		t.Fatalf("mkdir snapshots: %v", err)
+	}
+	return &server{reg: reg, scripts: dir, snapshots: snapshots, token: "secret"}, dir
 }
 
 func TestAuthMiddleware(t *testing.T) {
@@ -162,6 +166,106 @@ func TestGetVMFoundAndNotFound(t *testing.T) {
 	s.routes().ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusNotFound {
 		t.Errorf("want 404, got %d", rr2.Code)
+	}
+}
+
+func TestSnapshotCreateRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	body, _ := json.Marshal(hostagent.CreateSnapshotRequest{Class: "blaze-ubuntu-x64-2x", VCPU: 2, MemMiB: 8192})
+	req := httptest.NewRequest(http.MethodPost, "/snapshot/create", strings.NewReader(string(body)))
+	// deliberately no Authorization header
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("want 401, got %d", rr.Code)
+	}
+}
+
+func TestResumePoolRequiresAuth(t *testing.T) {
+	s, _ := newTestServer(t)
+	body, _ := json.Marshal(hostagent.ResumePoolRequest{
+		RunnerID: 1, Class: "blaze-ubuntu-x64-2x", RegTokenPayload: "abc",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/vm/resume-pool", strings.NewReader(string(body)))
+	// deliberately no Authorization header
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("want 401, got %d", rr.Code)
+	}
+}
+
+func TestResumePoolRejectsBadJSON(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/vm/resume-pool", strings.NewReader("not-json"))
+	req.Header.Set("Authorization", "Bearer secret")
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("want 400, got %d body=%s", rr.Code, rr.Body)
+	}
+}
+
+func TestListSnapshotsEmptyDir(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodGet, "/snapshots", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d body=%s", rr.Code, rr.Body)
+	}
+	var out []hostagent.SnapshotInfo
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(out) != 0 {
+		t.Errorf("want empty list, got %v", out)
+	}
+}
+
+func TestListSnapshotsSkipsUnreadyDirs(t *testing.T) {
+	s, _ := newTestServer(t)
+	// Create a class dir without a ready marker — must be ignored.
+	unready := filepath.Join(s.snapshots, "blaze-ubuntu-x64-2x")
+	if err := os.MkdirAll(unready, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	// Create another class dir *with* a ready marker.
+	readyCls := filepath.Join(s.snapshots, "blaze-ubuntu-x64-4x")
+	if err := os.MkdirAll(readyCls, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	f, err := os.Create(filepath.Join(readyCls, "ready"))
+	if err != nil {
+		t.Fatalf("create ready: %v", err)
+	}
+	f.Close()
+
+	req := httptest.NewRequest(http.MethodGet, "/snapshots", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("want 200, got %d", rr.Code)
+	}
+	var out []hostagent.SnapshotInfo
+	if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(out) != 1 || out[0].Class != "blaze-ubuntu-x64-4x" {
+		t.Errorf("want single ready entry for -4x, got %+v", out)
+	}
+}
+
+func TestSnapshotCreateRejectsBadJSON(t *testing.T) {
+	s, _ := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/snapshot/create", strings.NewReader("not-json"))
+	req.Header.Set("Authorization", "Bearer secret")
+	rr := httptest.NewRecorder()
+	s.routes().ServeHTTP(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("want 400, got %d body=%s", rr.Code, rr.Body)
 	}
 }
 
