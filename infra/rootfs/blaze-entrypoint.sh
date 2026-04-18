@@ -51,16 +51,19 @@ fi
 
 if [ -f "$MMDS_MARKER" ]; then
     echo "[blaze-entrypoint] MMDS mode — polling 169.254.169.254 for config"
+    # FC MMDS returns 501 on a default `Accept: */*` — only application/json or
+    # text/plain are accepted. We ask for JSON. Loop budget covers paused-VM
+    # wall-clock jumps (guest clock can advance hours on resume).
     PAYLOAD=""
-    for i in $(seq 1 60); do
-        RAW=$(curl -sS --max-time 2 http://169.254.169.254/blaze 2>/dev/null || true)
+    for i in $(seq 1 3600); do
+        RAW=$(curl -sS --max-time 2 -H 'Accept: application/json' http://169.254.169.254/blaze 2>/dev/null || true)
         if [ -n "$RAW" ] && echo "$RAW" | jq -e '.regtoken | length > 0' >/dev/null 2>&1; then
             PAYLOAD="$RAW"; break
         fi
         sleep 1
     done
     if [ -z "$PAYLOAD" ]; then
-        echo "[blaze-entrypoint] MMDS poll timed out after 60s" >&2; exit 1
+        echo "[blaze-entrypoint] MMDS poll timed out after 1h" >&2; exit 1
     fi
     REGTOKEN=$(echo "$PAYLOAD" | jq -r .regtoken)
     NAME=$(echo "$PAYLOAD" | jq -r .name)

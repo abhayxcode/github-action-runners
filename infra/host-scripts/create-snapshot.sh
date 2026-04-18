@@ -29,8 +29,10 @@ ROOTFS_SRC="${BLAZE_ROOT}/rootfs/ubuntu-runner.ext4"
 KERNEL="${BLAZE_ROOT}/kernels/vmlinux.bin"
 
 SNAP_DIR="${BLAZE_ROOT}/snapshots/${CLASS}"
-# Use a transient vm-id high enough to not collide with real runner ids.
-VM_ID="snap-$$"
+# Stable per-class working dir. The snapshot's `state` file embeds the drive
+# path, so the rootfs.ext4 must stay at this location forever — resume-snapshot.sh
+# loads from here, then PATCH /drives/rootfs redirects FC to the per-VM clone.
+VM_ID="snap-${CLASS}"
 WORK_DIR="${BLAZE_ROOT}/snapshot-build/${VM_ID}"
 TAP="tapsnap$$"
 # Bench-safe MAC in the 02:FC:EE reserved range for snapshot-build VMs.
@@ -44,13 +46,17 @@ done
 
 cleanup() {
     set +e
-    if [ -n "${FC_PID:-}" ] && kill -0 "$FC_PID" 2>/dev/null; then
-        kill "$FC_PID" 2>/dev/null || true
-        sleep 1
-        kill -9 "$FC_PID" 2>/dev/null || true
-    fi
+    # Kill firecracker by its unique api-sock path — $FC_PID points at the
+    # setsid bash wrapper, and sending TERM to the wrapper leaves the detached
+    # firecracker child running, which would then hold the tap + rootfs and
+    # break resume-snapshot.sh.
+    sudo pkill -9 -f "api-sock $SOCK" 2>/dev/null || true
+    sleep 1
     sudo ip link del "$TAP" 2>/dev/null || true
-    sudo rm -rf "$WORK_DIR"
+    # Do NOT remove $WORK_DIR — the snapshot state references
+    # $WORK_DIR/rootfs.ext4 and resume-snapshot.sh will fail if it's gone.
+    # Only wipe the volatile FC bits.
+    sudo rm -f "$WORK_DIR/fc.sock" "$WORK_DIR/console.log" 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -94,8 +100,7 @@ cat > "$WORK_DIR/config.json" <<CFG
   "network-interfaces": [{
     "iface_id": "eth0",
     "guest_mac": "$MAC",
-    "host_dev_name": "$TAP",
-    "allow_mmds_requests": true
+    "host_dev_name": "$TAP"
   }],
   "mmds-config": {
     "version": "V1",
@@ -157,6 +162,15 @@ sudo cp --reflink=auto "$WORK_DIR/rootfs.ext4" "$SNAP_DIR/rootfs.ext4"
 sudo chmod 0444 "$SNAP_DIR/rootfs.ext4"
 sudo chown ubuntu:ubuntu "$SNAP_DIR/rootfs.ext4"
 cp "$WORK_DIR/config.json" "$SNAP_DIR/config.json"
+
+# Firecracker 1.15.1 does not allow tap/MAC rebind post-snapshot-load (PATCH
+# /network-interfaces only accepts rate-limiters). Every resume of this
+# snapshot must therefore reuse the canonical TAP name + MAC. Record them for
+# resume-snapshot.sh.
+cat > "$SNAP_DIR/net-config" <<EOF
+TAP=$TAP
+MAC=$MAC
+EOF
 
 touch "$SNAP_DIR/ready"
 

@@ -8,6 +8,10 @@ Type=simple
 User=runner
 Group=runner
 WorkingDirectory=/home/runner/actions-runner
+# Firecracker MMDS (169.254.169.254) requires an explicit on-link route on the
+# guest; systemd-networkd's [Route] in 20-eth.network doesn't reliably add it
+# post-DHCP. `+` prefix runs this pre-exec as root regardless of User=.
+ExecStartPre=+/bin/sh -c "ip route replace 169.254.169.254/32 dev eth0 scope link"
 ExecStart=/usr/local/bin/blaze-entrypoint.sh
 Restart=no
 StandardOutput=journal

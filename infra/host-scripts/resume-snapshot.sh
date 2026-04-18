@@ -33,11 +33,19 @@ for f in "$SNAP_DIR/ready" "$SNAP_DIR/mem" "$SNAP_DIR/state" "$SNAP_DIR/rootfs.e
 done
 
 VM_DIR="${BLAZE_ROOT}/vms/vm-${VM_ID}"
-TAP="tap${VM_ID}"
 
-HI=$(printf '%02x' $(( (VM_ID / 256) & 0xFF )))
-LO=$(printf '%02x' $(( VM_ID & 0xFF )))
-MAC="02:FC:00:00:${HI}:${LO}"
+# Firecracker 1.15.1 refuses to rebind tap/MAC post-snapshot-load (PATCH
+# /network-interfaces only takes rate-limiters), so we *must* reuse the
+# canonical TAP + MAC captured at snapshot time. Only one resumed VM can be
+# live at once per class — pool manager serialises launches for target=1.
+if [ ! -f "$SNAP_DIR/net-config" ]; then
+    echo "snapshot missing net-config (was it built with a newer create-snapshot.sh?)" >&2
+    exit 1
+fi
+# shellcheck disable=SC1090
+. "$SNAP_DIR/net-config"
+: "${TAP:?net-config missing TAP}"
+: "${MAC:?net-config missing MAC}"
 
 sudo mkdir -p "$VM_DIR"
 sudo chown ubuntu:ubuntu "$VM_DIR"
@@ -110,15 +118,19 @@ api PUT /snapshot/load "$(cat <<JSON
 JSON
 )"
 
-# 2) Re-bind the saved eth0 to this VM's fresh tap + MAC.
-api PATCH /network-interfaces/eth0 "$(cat <<JSON
+# 2) Re-point the rootfs drive to this VM's per-clone copy. The snapshot's
+# state file references the canonical build path; without this PATCH the VM
+# resume fails with "No such file or directory".
+api PATCH /drives/rootfs "$(cat <<JSON
 {
-  "iface_id": "eth0",
-  "host_dev_name": "$TAP",
-  "guest_mac": "$MAC"
+  "drive_id": "rootfs",
+  "path_on_host": "$VM_DIR/rootfs.ext4"
 }
 JSON
 )"
+
+# Firecracker 1.15.1 doesn't support rebinding tap/MAC via PATCH, so we reuse
+# the canonical interface — no PATCH /network-interfaces call here.
 
 # 3) Populate MMDS with the regtoken payload (decoded from the base64 KV
 # bundle we share with the regtoken cold-boot path).

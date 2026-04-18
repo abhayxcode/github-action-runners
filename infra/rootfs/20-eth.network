@@ -8,3 +8,9 @@ IPv6AcceptRA=no
 [DHCP]
 UseDNS=yes
 UseNTP=yes
+
+# Route to Firecracker MMDS. Required for snapshot-resume guests that read
+# their runner config (regtoken, name, labels) from http://169.254.169.254/.
+[Route]
+Destination=169.254.169.254/32
+Scope=link
