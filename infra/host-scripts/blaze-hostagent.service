@@ -1,0 +1,17 @@
+[Unit]
+Description=Blaze host agent (Firecracker VM HTTP control)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+EnvironmentFile=/etc/blaze/hostagent.env
+ExecStart=/opt/blaze/bin/hostagent -addr 0.0.0.0:9000 -scripts /opt/blaze/bin -state /var/lib/blaze/hostagent-state.json
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
