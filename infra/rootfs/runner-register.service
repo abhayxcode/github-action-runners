@@ -1,0 +1,20 @@
+[Unit]
+Description=Blaze — register + run one-shot actions/runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runner
+Group=runner
+WorkingDirectory=/home/runner/actions-runner
+EnvironmentFile=/mnt/env/runner.env
+ExecStartPre=/bin/bash -c 'test -n "$GH_URL" && test -n "$REG_TOKEN" || { echo "missing env"; exit 1; }'
+ExecStartPre=/bin/bash -c 'if [ ! -f .runner ]; then ./config.sh --url "$GH_URL" --token "$REG_TOKEN" --labels "$LABELS" --name "$RUNNER_NAME" --unattended --ephemeral --disableupdate; fi'
+ExecStart=/home/runner/actions-runner/run.sh
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

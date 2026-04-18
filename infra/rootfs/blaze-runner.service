@@ -1,0 +1,17 @@
+[Unit]
+Description=Blaze — auto-register actions/runner via JIT config from kernel cmdline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=runner
+Group=runner
+WorkingDirectory=/home/runner/actions-runner
+ExecStart=/usr/local/bin/blaze-entrypoint.sh
+Restart=no
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

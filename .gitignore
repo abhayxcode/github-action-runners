@@ -1,0 +1,32 @@
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+bin/
+dist/
+.DS_Store
+vendor/
+.idea/
+.vscode/
+coverage.out
+*.test
+
+# terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.example.tfvars
+crash.log
+crash.*.log
+
+# next.js / web
+web/node_modules/
+web/.next/
+web/out/
+web/build/
+
+# local scratch
+.tmp-*
+/tmp-*
