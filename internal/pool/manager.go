@@ -22,8 +22,10 @@ import (
 // here (not in storage) to keep storage free of interface surface.
 type Store interface {
 	CountIdleRunners(ctx context.Context, class string) (int, error)
+	CountActivePoolMembers(ctx context.Context, class string) (int, error)
 	InsertPoolRunner(ctx context.Context, p storage.InsertPoolRunnerParams) (*storage.Runner, error)
 	ListIdleRunnersByClass(ctx context.Context, class string) ([]storage.Runner, error)
+	UpdateRunnerStatus(ctx context.Context, id int64, status string) error
 }
 
 // Launcher is the narrow slice of launcher.Launcher needed for pool backfill.
@@ -111,7 +113,16 @@ func (m *Manager) reconcileClass(ctx context.Context, cfg ClassConfig) error {
 	if cfg.Target <= 0 {
 		return nil
 	}
-	have, err := m.store.CountIdleRunners(ctx, cfg.Label)
+	var have int
+	var err error
+	if m.snapshotClasses[cfg.Label] {
+		// Snapshot classes share TAP+MAC across resumes — only one live VM
+		// per class at a time. Wait for the running member to exit before
+		// resuming the next, or the new resume tears down the old one's net.
+		have, err = m.store.CountActivePoolMembers(ctx, cfg.Label)
+	} else {
+		have, err = m.store.CountIdleRunners(ctx, cfg.Label)
+	}
 	if err != nil {
 		return err
 	}
@@ -162,10 +173,19 @@ func (m *Manager) launchOne(ctx context.Context, cfg ClassConfig) error {
 	if m.snapshotClasses[cfg.Label] {
 		slog.Info("pool resume", "class", cfg.Label, "runner_id", r.ID, "name", name)
 		_, err = m.launcher.ResumePoolMember(ctx, spec)
-		return err
+	} else {
+		slog.Info("pool cold-boot", "class", cfg.Label, "runner_id", r.ID, "name", name)
+		_, err = m.launcher.LaunchPoolMember(ctx, spec)
 	}
-	slog.Info("pool cold-boot", "class", cfg.Label, "runner_id", r.ID, "name", name)
-	_, err = m.launcher.LaunchPoolMember(ctx, spec)
+	if err != nil {
+		// Fresh ctx: parent may be cancelled, which would silently no-op the
+		// UPDATE and leave the row pending/idle — poisoning the pool gate.
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if uerr := m.store.UpdateRunnerStatus(cctx, r.ID, "failed"); uerr != nil {
+			slog.Error("mark pool runner failed", "runner_id", r.ID, "err", uerr)
+		}
+	}
 	return err
 }
 

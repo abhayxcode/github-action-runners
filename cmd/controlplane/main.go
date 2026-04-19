@@ -52,6 +52,12 @@ func main() {
 
 	store := storage.New(pgPool)
 
+	if n, err := store.PurgeStaleRunners(ctx, cfg.HostID); err != nil {
+		slog.Error("purge stale runners", "err", err)
+	} else {
+		slog.Info("purged stale runners", "count", n, "current_host_id", cfg.HostID)
+	}
+
 	var runnerLauncher launcher.Launcher
 	switch {
 	case cfg.HTTPLauncherEnabled():

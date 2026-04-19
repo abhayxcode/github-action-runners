@@ -13,13 +13,21 @@ import (
 )
 
 type fakeStore struct {
-	mu       sync.Mutex
-	idle     map[string]int
-	inserted int32
-	insertErr error
+	mu         sync.Mutex
+	idle       map[string]int
+	inserted   int32
+	insertErr  error
+	failedIDs  []int64
+	statusErr  error
 }
 
 func (f *fakeStore) CountIdleRunners(_ context.Context, class string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.idle[class], nil
+}
+
+func (f *fakeStore) CountActivePoolMembers(_ context.Context, class string) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.idle[class], nil
@@ -38,6 +46,18 @@ func (f *fakeStore) InsertPoolRunner(_ context.Context, p storage.InsertPoolRunn
 
 func (f *fakeStore) ListIdleRunnersByClass(_ context.Context, _ string) ([]storage.Runner, error) {
 	return nil, nil
+}
+
+func (f *fakeStore) UpdateRunnerStatus(_ context.Context, id int64, status string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.statusErr != nil {
+		return f.statusErr
+	}
+	if status == "failed" {
+		f.failedIDs = append(f.failedIDs, id)
+	}
+	return nil
 }
 
 type fakeLauncher struct {
@@ -184,6 +204,25 @@ func TestReconcileClassColdBootByDefault(t *testing.T) {
 	}
 	if ln.launched != 3 {
 		t.Errorf("launched=%d want 3", ln.launched)
+	}
+}
+
+func TestLaunchFailureMarksRunnerFailed(t *testing.T) {
+	store := &fakeStore{idle: map[string]int{"blaze-ubuntu-x64-2x": 0}}
+	ln := &fakeLauncher{err: errors.New("boom")}
+	m := New(store, ln, "owner/repo", 1, map[string]ClassConfig{
+		"blaze-ubuntu-x64-2x": {Label: "blaze-ubuntu-x64-2x", VCPU: 2, RAMMiB: 8192, Target: 1},
+	})
+	if err := m.launchOne(context.Background(), m.classes["blaze-ubuntu-x64-2x"]); err == nil {
+		t.Fatal("launchOne returned nil err; want error from launcher")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.failedIDs) != 1 {
+		t.Fatalf("failedIDs=%v want 1 entry", store.failedIDs)
+	}
+	if store.failedIDs[0] != 1 {
+		t.Errorf("failedIDs[0]=%d want 1", store.failedIDs[0])
 	}
 }
 

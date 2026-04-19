@@ -119,6 +119,23 @@ func (s *Store) ListRunners(ctx context.Context, limit int) ([]Runner, error) {
 	return runners, rows.Err()
 }
 
+// PurgeStaleRunners marks as 'terminated' any active-status runner row that
+// belongs to a different host (or no host at all — an orphan from an
+// interrupted launch). Called at controlplane startup so DB rows from prior
+// EC2 hosts don't poison the pool gate or orchestrator claims.
+func (s *Store) PurgeStaleRunners(ctx context.Context, currentHostID string) (int64, error) {
+	cmd, err := s.pool.Exec(ctx, `
+		UPDATE runners SET status='terminated',
+			terminated_at = COALESCE(terminated_at, now())
+		WHERE status IN ('pending','launching','registered','running')
+		  AND (host_id IS NULL OR host_id <> $1)
+	`, currentHostID)
+	if err != nil {
+		return 0, err
+	}
+	return cmd.RowsAffected(), nil
+}
+
 // --- Warm pool ------------------------------------------------------------
 
 type InsertPoolRunnerParams struct {
@@ -155,6 +172,22 @@ func (s *Store) CountIdleRunners(ctx context.Context, runnerClass string) (int, 
 		WHERE runner_class=$1
 		  AND pool_state='idle'
 		  AND status IN ('pending','launching','registered')
+	`, runnerClass).Scan(&n)
+	return n, err
+}
+
+// CountActivePoolMembers returns the number of non-terminated pool members
+// for a class, irrespective of pool_state. Snapshot classes use this instead
+// of CountIdleRunners because Firecracker v1.15.1 forces one live resumed VM
+// per class (shared TAP + MAC); firing a second resume while the first is
+// still running tears down the first's network mid-job.
+func (s *Store) CountActivePoolMembers(ctx context.Context, runnerClass string) (int, error) {
+	var n int
+	err := s.pool.QueryRow(ctx, `
+		SELECT COUNT(*) FROM runners
+		WHERE runner_class=$1
+		  AND pool_state IN ('idle','assigned')
+		  AND status IN ('pending','launching','registered','running')
 	`, runnerClass).Scan(&n)
 	return n, err
 }
