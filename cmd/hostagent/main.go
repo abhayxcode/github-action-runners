@@ -56,6 +56,7 @@ func main() {
 			slog.Warn("persist reconcile", "err", err)
 		}
 	}
+	sweepOrphanFC(reg)
 
 	srv := &server{reg: reg, scripts: *scriptDir, snapshots: *snapshotDir, token: token}
 
@@ -532,6 +533,63 @@ func (r *registry) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return len(r.vms)
+}
+
+// --- orphan sweep -------------------------------------------------------
+
+var fcSockPathRE = regexp.MustCompile(`/opt/blaze/vms/vm-([A-Za-z0-9_-]+)/fc\.sock`)
+
+// sweepOrphanFC kills Firecracker processes whose VM_ID isn't in the
+// registry — i.e. ghosts left over when controlplane lost reach to /terminate
+// mid-request. Best-effort; logs each action.
+func sweepOrphanFC(reg *registry) {
+	known := map[string]struct{}{}
+	reg.mu.Lock()
+	for _, v := range reg.vms {
+		// VMID stored as "vm-<id>"; strip prefix to match script path.
+		known[strings.TrimPrefix(v.VMID, "vm-")] = struct{}{}
+	}
+	reg.mu.Unlock()
+
+	procs, err := os.ReadDir("/proc")
+	if err != nil {
+		slog.Warn("orphan sweep: read /proc", "err", err)
+		return
+	}
+	for _, e := range procs {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 1 {
+			continue
+		}
+		data, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err != nil || len(data) == 0 {
+			continue
+		}
+		cmdline := strings.ReplaceAll(string(data), "\x00", " ")
+		m := fcSockPathRE.FindStringSubmatch(cmdline)
+		if m == nil {
+			continue
+		}
+		vmID := m[1]
+		if _, ok := known[vmID]; ok {
+			continue
+		}
+		slog.Info("orphan FC sweep: killing", "pid", pid, "vm_id", vmID)
+		if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+			slog.Warn("orphan FC sweep: kill", "pid", pid, "err", err)
+		}
+		vmDir := "/opt/blaze/vms/vm-" + vmID
+		if err := os.RemoveAll(vmDir); err != nil {
+			slog.Warn("orphan FC sweep: rm vm dir", "dir", vmDir, "err", err)
+		}
+		// Tap convention from launch-vm.sh / stop-vm.sh: tap<VM_ID>. Snapshot-resumed
+		// VMs use a shared canonical tap (per-class), so del may no-op or clobber —
+		// best-effort only; next launch/resume recreates it.
+		tap := "tap" + vmID
+		if out, err := exec.Command("ip", "link", "del", tap).CombinedOutput(); err != nil {
+			slog.Info("orphan FC sweep: tap cleanup", "tap", tap, "err", err, "out", strings.TrimSpace(string(out)))
+		}
+	}
 }
 
 // --- helpers ------------------------------------------------------------
