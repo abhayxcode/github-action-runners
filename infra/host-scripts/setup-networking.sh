@@ -82,7 +82,8 @@ fi
 # 127.0.0.53 on the host.
 echo "[net] installing dnsmasq for guest DHCP"
 export DEBIAN_FRONTEND=noninteractive
-sudo apt-get install -yq dnsmasq >/dev/null
+# conntrack(8) CLI used by resume-snapshot.sh to flush stale NAT entries.
+sudo apt-get install -yq dnsmasq conntrack >/dev/null
 sudo tee /etc/dnsmasq.d/blaze.conf >/dev/null <<EOF
 interface=$BRIDGE
 bind-interfaces

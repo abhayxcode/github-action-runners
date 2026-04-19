@@ -12,6 +12,10 @@ WorkingDirectory=/home/runner/actions-runner
 # guest; systemd-networkd's [Route] in 20-eth.network doesn't reliably add it
 # post-DHCP. `+` prefix runs this pre-exec as root regardless of User=.
 ExecStartPre=+/bin/sh -c "ip route replace 169.254.169.254/32 dev eth0 scope link"
+# Snapshot-resume: neighbour table is frozen from canonical-VM boot. Stale ARP
+# entries kill the first gateway-bound long-lived TCP flow (broker long-poll
+# mid-job). FC network-for-clones recipe. No-op on cold boot (empty table).
+ExecStartPre=+/bin/sh -c "ip -family inet neigh flush all; ip -family inet6 neigh flush all || true"
 ExecStart=/usr/local/bin/blaze-entrypoint.sh
 Restart=no
 StandardOutput=journal

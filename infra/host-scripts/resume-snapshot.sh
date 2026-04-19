@@ -184,6 +184,13 @@ if [ -z "$GUEST_IP" ]; then
     exit 3
 fi
 
+# Snapshot-resume: the canonical TAP+MAC is reused across every pool rotation
+# for this class, so host conntrack likely has stale NAT entries from prior
+# resumes that will mis-route this VM's new flows (broker long-poll dies mid-
+# job). Wipe both directions. -D exits nonzero if table empty — ignore.
+sudo conntrack -D -s "$GUEST_IP" >/dev/null 2>&1 || true
+sudo conntrack -D -d "$GUEST_IP" >/dev/null 2>&1 || true
+
 echo "VM_ID=$VM_ID"
 echo "GUEST_IP=$GUEST_IP"
 echo "MAC=$MAC"

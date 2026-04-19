@@ -142,6 +142,10 @@ fi
 echo "[create-snapshot] waiting 20s for canonical VM to settle into MMDS poll"
 sleep 20
 
+# Let the guest's most recent periodic `sync` (from blaze-entrypoint's MMDS
+# loop) finish landing on the host backing file before we freeze the VM.
+sleep 1
+
 # Pause the VM.
 echo "[create-snapshot] pausing VM"
 curl --silent --fail --show-error --unix-socket "$SOCK" \
@@ -156,6 +160,10 @@ curl --silent --fail --show-error --unix-socket "$SOCK" \
     -X PUT 'http://localhost/snapshot/create' \
     -H 'Content-Type: application/json' \
     -d "{\"snapshot_type\":\"Full\",\"snapshot_path\":\"$SNAP_DIR/state\",\"mem_file_path\":\"$SNAP_DIR/mem\"}"
+
+# Flush host page cache for rootfs.ext4 so the reflink copy below sees a
+# fully-durable on-disk image, not dirty pages still en route to storage.
+sync
 
 # Persist a pristine read-only rootfs copy + the FC config for resume-time use.
 sudo cp --reflink=auto "$WORK_DIR/rootfs.ext4" "$SNAP_DIR/rootfs.ext4"

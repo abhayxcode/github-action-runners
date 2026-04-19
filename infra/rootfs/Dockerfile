@@ -19,6 +19,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         net-tools \
         dbus \
         kmod \
+        chrony \
         libicu70 \
         liblttng-ust1 \
         libkrb5-3 \
@@ -57,7 +58,8 @@ RUN set -eux; \
 # (can't modify here — Docker bind-mounts /etc/resolv.conf read-only)
 RUN systemctl enable systemd-networkd \
     && systemctl enable systemd-resolved \
-    && systemctl enable ssh
+    && systemctl enable ssh \
+    && systemctl enable chrony
 
 # Install blaze auto-register entrypoint (reads /proc/cmdline for JIT config)
 COPY blaze-entrypoint.sh /usr/local/bin/blaze-entrypoint.sh
